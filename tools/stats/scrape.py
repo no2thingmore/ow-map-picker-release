@@ -330,16 +330,23 @@ def fill_empty_maps(old_stats, new_stats, filled=()):
     return stats, sorted({*filled, *maps})
 
 
-def held_copy(old, ratio, when, new_stats=None):
+def held_copy(old, ratio, when, new_stats=None, new_heroes=None):
     """지금 통계를 두고 확인 시각(updated)과 '이전 통계 유지' 표시(held)를 바꾼 것. 통째로 빈 맵만 새 통계로 채운다(fill_empty_maps).
     held = {from: 이 통계를 실제로 받은 시각, since: 유지를 시작한 시각, ratio: 새 통계 판 수 / 이 통계 판 수(추정), filled: 새 통계로 채운 맵(있을 때만)}.
-    updated를 지금으로 두는 건, 공유 통계를 받는 예전 버전 앱도 '새 파일'로 보고 이 통계를 그대로 받게 하려고."""
+    updated를 지금으로 두는 건, 공유 통계를 받는 예전 버전 앱도 '새 파일'로 보고 이 통계를 그대로 받게 하려고.
+    영웅 목록은 새 통계에서 처음 본 영웅(new_heroes 중 지금 목록에 없는 것)만 더한다. 시즌 첫 주 새 영웅(2026-12 허드슨)이
+    유지 중에도 영웅 고르기와 인식에 나오게. 그 영웅의 통계는 이전 통계에 없으니 화면엔 '데이터 없음'. 있던 영웅 정보는 그대로."""
     h = old.get("held") or {}
     stats, filled = fill_empty_maps(old.get("stats"), new_stats, h.get("filled") or ())
     held = {"from": h.get("from") or old.get("updated"), "since": h.get("since") or when, "ratio": round(ratio, 4)}
     if filled:
         held["filled"] = filled
-    return {**old, "updated": when, "stats": stats, "held": held}
+    out = {**old, "updated": when, "stats": stats, "held": held}
+    known = old.get("heroes")
+    added = {hid: hv for hid, hv in (new_heroes or {}).items() if hid not in known} if known is not None else {}
+    if added:  # 영웅 목록이 없는 파일(data-qp.js)엔 만들지 않음
+        out["heroes"] = {**known, **added}
+    return out
 
 
 def fetch_shared(base=SHARED_BASE):
@@ -379,7 +386,7 @@ def fetch_shared(base=SHARED_BASE):
         if old and not d.get("held"):
             hold, ratio = should_hold(d.get("stats"), old)
             if hold:
-                got[name] = held_copy(old, ratio, datetime.now(KST).strftime("%Y-%m-%d %H:%M"), d.get("stats"))
+                got[name] = held_copy(old, ratio, datetime.now(KST).strftime("%Y-%m-%d %H:%M"), d.get("stats"), d.get("heroes"))
                 print(f"공유 통계 {name}: 새 통계 판 수가 지금 통계의 약 1/{1 / ratio:.0f} (패치 직후로 보임) → {got[name]['held']['from']} 통계 유지")
     if len(not_newer) == 2:
         # 공유 통계는 하루 1번 올라오고 앱은 20시간마다 확인한다. 아직 그대로면 넥슨에 직접 받으러 가지 않고 다음 확인까지 둔다
@@ -506,7 +513,12 @@ def main(argv=None):
             return 1
         hold, ratio = should_hold(stats, old)
         if hold:
-            kept = held_copy(old, ratio, now(), stats)
+            kept = held_copy(old, ratio, now(), stats, heroes)
+            fresh = {hid: kept["heroes"][hid] for hid in kept.get("heroes", {}) if hid not in (old.get("heroes") or {})}
+            if fresh:  # 유지 중에 새로 나온 영웅: 사진과 기술 이름 받기 (기술 이름은 인식에 씀)
+                cache_images(kept["heroes"])
+                fetch_skills(fresh)
+                print(f"새 영웅 {', '.join(h['name'] for h in fresh.values())}: 이전 통계 유지 중에도 영웅 목록에 넣음")
             write_data(kept)
             print(f"경쟁전: 새 통계 판 수가 지금 통계의 약 1/{1 / ratio:.0f} (패치 직후로 보임) → {kept['held']['from']} 통계 유지")
         else:
