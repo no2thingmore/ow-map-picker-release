@@ -1,7 +1,7 @@
 """소개 페이지의 '업데이트 내역'(docs/releases.html)을 개발 저장소의 changes.json으로 만든다.
 
 사용: python tools/site/build_releases.py <개발 저장소의 changes.json>
-- 버전마다 날짜 · 요약 한 줄 · 바뀐 점 · 사진(changes.json의 media)을 넣고, 사진 그림은 docs/site/img/changes/로 복사한다.
+- 버전마다 날짜, 요약 한 줄, 바뀐 점, 사진(changes.json의 media)을 넣고, 사진 그림은 docs/site/img/changes/로 복사한다.
 - 요약은 changes.json의 summary, 없으면 docs/releases/v<버전>.md 첫 줄. 그 파일이 있으면 '사진으로 자세히' 링크를 단다.
 - 모양은 프로그램 안 '업데이트 내역' 화면(개발 저장소 changes.html)과 같게 (2026-11-08 사용자 요청):
   왼쪽 버전 목록 + 오른쪽 마름모 시간줄, 바뀐 점은 모두 보이게, [추가]/[개선]/[고침]은 색 표시, 개선 전/후 사진 나란히, 누르면 크게.
@@ -39,7 +39,7 @@ def title_of(v):
         return None, False
     first = open(p, encoding="utf-8").readline().strip()
     # 새 형식 '# v0.8.3 통계 받기가 7분에서 1초로' → 버전 뒤 글자, 예전 형식 '# v0.8.2 · 사진으로 … (제목)' → 괄호 안
-    m = re.match(r"#\s*v[\d.]+\s+(?!·)(.+)$", first) or re.search(r"\(([^)]+)\)\s*$", first)
+    m = re.match(r"#\s*v[\d.]+\s+(?!\u00b7)(.+)$", first) or re.search(r"\(([^)]+)\)\s*$", first)
     return (m.group(1).strip() if m else None), True
 
 
@@ -79,7 +79,7 @@ def zoom_img(src_root, rel, alt):
 
 
 def media_html(media, src_root, version, prev):
-    """{before, after} 쌍은 왼쪽 '개선 전 v이전'(회색) · 오른쪽 '개선 후 v이번'(주황) 나란히, {src} 한 장은 폭 전체"""
+    """{before, after} 쌍은 왼쪽 '개선 전 v이전'(회색), 오른쪽 '개선 후 v이번'(주황) 나란히, {src} 한 장은 폭 전체"""
     if not media:
         return ""
     figs = []
@@ -144,7 +144,7 @@ def main(changes_path):
     print(out, len(page) // 1024, "KB,", len(data), "버전")
 
 
-# 버전 목록: 보고 있는 버전 강조. 사진: 누르면 확대 창(쌍은 나란히), 바깥·✕·Esc로 닫고 눌렀던 사진으로 포커스. 프로그램 changes.html과 같은 동작
+# 버전 목록: 보고 있는 버전 강조. 사진: 누르면 확대 창(쌍은 나란히), 바깥, ✕, Esc로 닫고 눌렀던 사진으로 포커스. 프로그램 changes.html과 같은 동작
 SCRIPT = """(() => {
   const $ = (s) => document.querySelector(s);
   if ("IntersectionObserver" in window) {
@@ -204,7 +204,7 @@ TEMPLATE = """<!doctype html>
 <meta charset="utf-8">
 <meta name="google-site-verification" content="iW7dX4CgawFbVuh55kqrlvdH8QZOWC4l0NRZZ0WInyc" />
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>업데이트 내역 · 버전별 바뀐 점 | 오버워치 영웅 선택 가이드</title>
+<title>업데이트 내역: 버전별 바뀐 점 | 오버워치 영웅 선택 가이드</title>
 <meta name="description" content="오버워치 영웅 선택 가이드의 버전별 바뀐 점. 최신 v{latest}({date})부터 처음 버전까지, 사진과 내려받기 링크.">
 <link rel="canonical" href="{site}releases.html">
 <meta name="theme-color" content="#101318">
@@ -213,7 +213,7 @@ TEMPLATE = """<!doctype html>
 <meta property="og:type" content="article">
 <meta property="og:locale" content="ko_KR">
 <meta property="og:site_name" content="오버워치 영웅 선택 가이드">
-<meta property="og:title" content="업데이트 내역 · 최신 v{latest} | 오버워치 영웅 선택 가이드">
+<meta property="og:title" content="업데이트 내역, 최신 v{latest} | 오버워치 영웅 선택 가이드">
 <meta property="og:description" content="버전마다 바뀐 점과 사진.">
 <meta property="og:url" content="{site}releases.html">
 <meta property="og:image" content="{site}og.png">
@@ -248,7 +248,7 @@ TEMPLATE = """<!doctype html>
 
   <div class="cta">
     <div class="wrap">
-      <div><h2 class="disp">최신 버전 받기</h2><p>v{latest} · 파일 하나 받아 더블클릭하면 끝.</p></div>
+      <div><h2 class="disp">최신 버전 받기</h2><p>v{latest}. 파일 하나 받아 더블클릭하면 끝</p></div>
       <a class="btn go" href="{repo}/releases/latest/download/OW-MapPicker.bat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>무료로 받기</a>
     </div>
   </div>
@@ -263,8 +263,8 @@ TEMPLATE = """<!doctype html>
   <div class="wrap">
     <p>개인이 만든 <b>비공식</b> 팬 제작 도구. Blizzard Entertainment, 넥슨과 관련 없음. Overwatch는 Blizzard Entertainment, Inc.의 상표.</p>
     <p>프로그램 안 '업데이트 내역'과 같은 내용.</p>
-    <p>© 2026 no2thingmore. 모든 권리 보유. 개인 PC에서 실행하는 것만 허락, 코드 복제·수정·재배포와 이 코드를 바탕으로 한 프로그램 제작 금지 (<a href="https://github.com/no2thingmore/ow-map-picker-release/blob/main/LICENSE">사용 허락 조건</a>).</p>
-    <p><a href="./">처음으로</a> · <a href="guide.html">사용법</a> · <a href="{repo}/releases">GitHub 전체 버전</a></p>
+    <p>© 2026 no2thingmore. 모든 권리 보유. 개인 PC에서 실행하는 것만 허락, 코드 복제, 수정, 재배포와 이 코드를 바탕으로 한 프로그램 제작 금지 (<a href="https://github.com/no2thingmore/ow-map-picker-release/blob/main/LICENSE">사용 허락 조건</a>).</p>
+    <p><a href="./">처음으로</a> | <a href="guide.html">사용법</a> | <a href="{repo}/releases">GitHub 전체 버전</a></p>
     <p class="hits">조회수 <b id="hits">0</b></p>
   </div>
 </footer>
