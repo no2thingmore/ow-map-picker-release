@@ -11,6 +11,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 from datetime import datetime, timezone, timedelta
 
@@ -27,6 +28,8 @@ KST = timezone(timedelta(hours=9))
 SHARED_BASE = "https://raw.githubusercontent.com/no2thingmore/ow-map-picker-release/stats/"
 SHARED_MAX_AGE_H = 54   # 이보다 오래된 공유 통계는 안 씀 (GitHub 작업이 멈췄을 때는 직접 받게). 하루 1번이라 한 번 놓친 것(48시간 + GitHub 지연)까지는 공유 통계로
 DELAY_MAX = 5.0         # 막히면(실패하면) 요청 사이 대기를 이만큼까지 늘림
+BLOCKED_RUN = 10        # 요청이 이만큼 연달아 실패하면 막힌 것으로 보고 그만둠 (전에는 남은 수백 번을 다 해 봐서 1시간 넘게 걸렸음)
+TMP_KEEP_SEC = 24 * 3600  # 쓰다 만 임시 파일은 이만큼 지나면 치움 (그 안의 것은 다른 받기가 쓰는 중일 수 있음)
 # 이전 통계 유지 (2026-11-05 사용자 결정): 넥슨 통계는 패치마다 0부터 다시 쌓여서, 패치 직후 새 통계는 판 수가 아주 적다
 # (5시즌 중간 패치 다음 날 실측: 이전의 약 1/100, 마스터 칸의 53%가 승률 0%·100%). 그동안은 지금 통계를 그대로 쓴다.
 # 기준: 새 통계 판 수(추정)가 지금 통계의 1/6 미만. 시뮬레이션에서 실제 1/8일 때 추정이 약 1/6이고,
@@ -42,21 +45,52 @@ DROP_RATIO = 0.5
 THUMB = 96  # 화면에는 40~44px로 보이니 2배 크기면 충분 (원본 256px ≈ 170KB → 약 15KB)
 
 
+def replace_file(src, dst, tries=3, wait=0.1):
+    """src를 dst 자리로 옮긴다 (os.replace). Windows에서는 dst가 잠깐 열려 있으면(백신 검사, 탐색기 미리 보기) PermissionError가 나므로
+    짧게 쉬고 다시 해 본다. 끝까지 막히면 오류를 그대로 낸다. (app.py, detect.py에도 같은 함수가 있다: 이 파일은 혼자 공개 저장소로 복사된다)"""
+    for i in range(tries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(wait * (i + 1))
+
+
 def _shrink(path):
+    """사진을 작게 줄여 둔다. 그림으로 못 읽으면(받다 끊긴 파일, 그림 대신 온 오류 쪽) False.
+    예전엔 깨진 파일에서 예외가 났고, 이미 있는 파일은 다시 받지 않아서 통계 받기가 매번 같은 곳에서 끝났다."""
     try:
         from PIL import Image
     except ImportError:  # Pillow 없이 실행하면 원본 그대로 둔다
-        return
-    with Image.open(path) as im:
-        if max(im.size) <= THUMB:
-            return
-        im = im.convert("RGBA")
-        im.thumbnail((THUMB, THUMB), Image.LANCZOS)
-        im.save(path, optimize=True)
+        return True
+    try:
+        with Image.open(path) as im:
+            im.load()  # 작은 그림도 끝까지 읽어 본다 (크기만 보면 잘린 파일을 못 알아챈다)
+            if max(im.size) <= THUMB:
+                return True
+            small = im.convert("RGBA")
+        small.thumbnail((THUMB, THUMB), Image.LANCZOS)
+    except Exception as e:  # Pillow는 깨진 모양에 따라 OSError, SyntaxError, ValueError 등 여러 가지를 낸다
+        print(f"  사진을 못 읽음 {os.path.basename(path)}: {type(e).__name__}")
+        return False
+    tmp = path + ".tmp"
+    try:  # 임시 파일에 쓰고 이름을 바꾼다: 쓰다가 끊겨도 반쯤 쓴 사진이 남지 않게
+        small.save(tmp, format="PNG", optimize=True)
+        replace_file(tmp, path)
+    except OSError as e:
+        print(f"  사진 줄이기 실패 {os.path.basename(path)} (원본 그대로 씀): {e}")
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return True
 
 
 def cache_images(heroes):
-    """영웅 사진을 img/에 한 번만 받아 작게 줄여 두고 heroes[id]['local']에 상대 경로를 적는다."""
+    """영웅 사진을 img/에 한 번만 받아 작게 줄여 두고 heroes[id]['local']에 상대 경로를 적는다.
+    받아 둔 사진이 깨져 있으면 지우고 한 번 다시 받는다. 그래도 못 읽으면 그 영웅만 사진 없이 둔다."""
     import urllib.request
     os.makedirs(IMG_DIR, exist_ok=True)
     got = 0
@@ -66,20 +100,27 @@ def cache_images(heroes):
             continue
         name = f"{hid}.png"
         path = os.path.join(IMG_DIR, name)
-        if not os.path.exists(path):
+        for _ in range(2):
+            if not os.path.exists(path):
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": nexon.USER_AGENT})
+                    with urllib.request.urlopen(req, timeout=20) as r:
+                        body = r.read()
+                    with open(path + ".tmp", "wb") as f:
+                        f.write(body)
+                    replace_file(path + ".tmp", path)
+                    got += 1
+                    time.sleep(0.1)
+                except Exception as e:
+                    print(f"  사진 실패 {hid}: {e}")
+                    break
+            if _shrink(path):
+                h["local"] = f"img/{name}"
+                break
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": nexon.USER_AGENT})
-                with urllib.request.urlopen(req, timeout=20) as r:
-                    body = r.read()
-                with open(path, "wb") as f:
-                    f.write(body)
-                got += 1
-                time.sleep(0.1)
-            except Exception as e:
-                print(f"  사진 실패 {hid}: {e}")
-                continue
-        _shrink(path)
-        h["local"] = f"img/{name}"
+                os.remove(path)
+            except OSError:
+                break
     print(f"영웅 사진: 새로 {got}장, 전체 {sum(1 for h in heroes.values() if 'local' in h)}장")
 
 
@@ -109,30 +150,62 @@ def fetch_skills(heroes, delay=0.3):
     print(f"영웅 기술 이름: {got}/{len(heroes)}명")
 
 
+def _write_js(path, head, data):
+    """임시 파일에 다 쓴 뒤 바꿔치기. 임시 파일 이름은 쓰는 쪽마다 다르게 한다:
+    자동 받기와 update.bat이 겹쳐 돌 때 같은 임시 파일에 섞어 쓰거나, 한쪽이 옮긴 파일을 다른 쪽이 못 찾아 멈추지 않게."""
+    tmp = f"{path}.{os.getpid()}-{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(head)
+            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+            f.write(";\n")
+        replace_file(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def sweep_tmp(now=None):
+    """예전에 쓰다 만 임시 파일(data.js.*.tmp, data-qp.js.*.tmp)을 치운다. 받는 도중 꺼지면 남는다."""
+    now = time.time() if now is None else now
+    for path in (OUT_PATH, QP_PATH):
+        folder, base = os.path.dirname(path), os.path.basename(path)
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for n in names:
+            if n.startswith(base + ".") and n.endswith(".tmp"):
+                try:
+                    if now - os.path.getmtime(os.path.join(folder, n)) > TMP_KEEP_SEC:
+                        os.remove(os.path.join(folder, n))
+                except OSError:
+                    pass
+
+
 def write_data(data):
-    tmp = OUT_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("window.OW_DATA = ")
-        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-        f.write(";\n")
-    os.replace(tmp, OUT_PATH)
+    _write_js(OUT_PATH, "window.OW_DATA = ", data)
 
 
 def write_qp(data):
-    """빠른 대전 통계는 따로 (data-qp.js, 화면이 빠른 대전일 때 씀). 영웅·맵 목록은 data.js 것을 같이 쓴다."""
-    tmp = QP_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("window.OW_DATA_QP = ")
-        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-        f.write(";\n")
-    os.replace(tmp, QP_PATH)
+    """빠른 대전 통계는 따로 (data-qp.js, 화면이 빠른 대전일 때 씀). 영웅, 맵 목록은 data.js 것을 같이 쓴다."""
+    _write_js(QP_PATH, "window.OW_DATA_QP = ", data)
+
+
+class Blocked(Exception):
+    """요청이 BLOCKED_RUN번 연달아 실패해 받기를 그만둠 (접속이 막혔거나 인터넷이 끊김)."""
 
 
 def collect(rq, ranks, map_keys, args, heroes, label, on_rank=None):
     """티어 × 맵 전체 조합 → stats[티어][맵][영웅] = [픽률, 승률, 밴률], 실패 목록. heroes에 처음 본 영웅을 채운다.
     ranks는 받을 순서대로. '전체'가 맨 앞이면 '전체'에서 빈 맵(지금 통계가 없는 맵)은 다른 티어에서 건너뛴다.
-    on_rank(stats)는 티어 하나를 다 받을 때마다 (먼저 받은 티어를 바로 저장하려고)."""
+    on_rank(stats)는 티어 하나를 다 받을 때마다 (먼저 받은 티어를 바로 저장하려고).
+    요청이 BLOCKED_RUN번 연달아 실패하면 Blocked를 던지고 그만둔다 (띄엄띄엄 실패하는 것은 전처럼 끝까지 받고 실패 목록에 적음)."""
     stats, failed = {}, []
+    fail_run = 0
     total = len(ranks) * len(map_keys)
     done = 0
     started = time.time()
@@ -149,6 +222,7 @@ def collect(rq, ranks, map_keys, args, heroes, label, on_rank=None):
             try:
                 _, rows = nexon.get_filters_and_list(params)
                 ok_run += 1
+                fail_run = 0
                 if ok_run >= 20 and delay > args.delay:  # 한동안 잘 되면 다시 빠르게
                     delay, ok_run = max(args.delay, delay / 2), 0
                 if r["value"] == "all" and not rows:
@@ -157,6 +231,10 @@ def collect(rq, ranks, map_keys, args, heroes, label, on_rank=None):
                 failed.append(f"{r['value']}/{mk}: {e}")
                 rows = []
                 delay, ok_run = min(DELAY_MAX, max(delay * 2, 1.0)), 0
+                fail_run += 1
+                if fail_run >= BLOCKED_RUN:
+                    print()
+                    raise Blocked(f"{label}: 요청이 연달아 {fail_run}번 실패 ({e})") from e
             entry = {}
             for h in rows:
                 hid = h["heroId"]
@@ -330,16 +408,23 @@ def fill_empty_maps(old_stats, new_stats, filled=()):
     return stats, sorted({*filled, *maps})
 
 
-def held_copy(old, ratio, when, new_stats=None):
+def held_copy(old, ratio, when, new_stats=None, new_heroes=None):
     """지금 통계를 두고 확인 시각(updated)과 '이전 통계 유지' 표시(held)를 바꾼 것. 통째로 빈 맵만 새 통계로 채운다(fill_empty_maps).
     held = {from: 이 통계를 실제로 받은 시각, since: 유지를 시작한 시각, ratio: 새 통계 판 수 / 이 통계 판 수(추정), filled: 새 통계로 채운 맵(있을 때만)}.
-    updated를 지금으로 두는 건, 공유 통계를 받는 예전 버전 앱도 '새 파일'로 보고 이 통계를 그대로 받게 하려고."""
+    updated를 지금으로 두는 건, 공유 통계를 받는 예전 버전 앱도 '새 파일'로 보고 이 통계를 그대로 받게 하려고.
+    영웅 목록은 새 통계에서 처음 본 영웅(new_heroes 중 지금 목록에 없는 것)만 더한다. 시즌 첫 주 새 영웅(2026-12 허드슨)이
+    유지 중에도 영웅 고르기와 인식에 나오게. 그 영웅의 통계는 이전 통계에 없으니 화면엔 '데이터 없음'. 있던 영웅 정보는 그대로."""
     h = old.get("held") or {}
     stats, filled = fill_empty_maps(old.get("stats"), new_stats, h.get("filled") or ())
     held = {"from": h.get("from") or old.get("updated"), "since": h.get("since") or when, "ratio": round(ratio, 4)}
     if filled:
         held["filled"] = filled
-    return {**old, "updated": when, "stats": stats, "held": held}
+    out = {**old, "updated": when, "stats": stats, "held": held}
+    known = old.get("heroes")
+    added = {hid: hv for hid, hv in (new_heroes or {}).items() if hid not in known} if known is not None else {}
+    if added:  # 영웅 목록이 없는 파일(data-qp.js)엔 만들지 않음
+        out["heroes"] = {**known, **added}
+    return out
 
 
 def fetch_shared(base=SHARED_BASE):
@@ -379,7 +464,7 @@ def fetch_shared(base=SHARED_BASE):
         if old and not d.get("held"):
             hold, ratio = should_hold(d.get("stats"), old)
             if hold:
-                got[name] = held_copy(old, ratio, datetime.now(KST).strftime("%Y-%m-%d %H:%M"), d.get("stats"))
+                got[name] = held_copy(old, ratio, datetime.now(KST).strftime("%Y-%m-%d %H:%M"), d.get("stats"), d.get("heroes"))
                 print(f"공유 통계 {name}: 새 통계 판 수가 지금 통계의 약 1/{1 / ratio:.0f} (패치 직후로 보임) → {got[name]['held']['from']} 통계 유지")
     if len(not_newer) == 2:
         # 공유 통계는 하루 1번 올라오고 앱은 20시간마다 확인한다. 아직 그대로면 넥슨에 직접 받으러 가지 않고 다음 확인까지 둔다
@@ -417,6 +502,7 @@ def main(argv=None):
     ap.add_argument("--queue", choices=["both", "comp", "quick"], default="both",
                     help="경쟁전(comp)·빠른 대전(quick) 중 받을 것 (기본: 둘 다)")
     args = ap.parse_args(argv)
+    sweep_tmp()
 
     if args.shared:
         return fetch_shared()
@@ -495,7 +581,11 @@ def main(argv=None):
 
     # 경쟁전 먼저 (밴이 있고 더 많이 씀)
     if args.queue in ("both", "comp"):
-        stats, failed = collect("2", order, map_keys, args, heroes, "경쟁전", on_rank=early)
+        try:
+            stats, failed = collect("2", order, map_keys, args, heroes, "경쟁전", on_rank=early)
+        except Blocked as e:
+            print(f"{e} → 받기를 그만둠. data.js는 그대로. 잠시 후 다시 시도")
+            return 1
         # 네트워크 문제 등으로 많이 실패했으면 기존의 멀쩡한 데이터를 덮어쓰지 않는다
         if len(failed) > total * 0.1 and os.path.exists(OUT_PATH):
             print("실패가 많아 기존 data.js 유지. 잠시 후 다시 시도")
@@ -506,7 +596,12 @@ def main(argv=None):
             return 1
         hold, ratio = should_hold(stats, old)
         if hold:
-            kept = held_copy(old, ratio, now(), stats)
+            kept = held_copy(old, ratio, now(), stats, heroes)
+            fresh = {hid: kept["heroes"][hid] for hid in kept.get("heroes", {}) if hid not in (old.get("heroes") or {})}
+            if fresh:  # 유지 중에 새로 나온 영웅: 사진과 기술 이름 받기 (기술 이름은 인식에 씀)
+                cache_images(kept["heroes"])
+                fetch_skills(fresh)
+                print(f"새 영웅 {', '.join(h['name'] for h in fresh.values())}: 이전 통계 유지 중에도 영웅 목록에 넣음")
             write_data(kept)
             print(f"경쟁전: 새 통계 판 수가 지금 통계의 약 1/{1 / ratio:.0f} (패치 직후로 보임) → {kept['held']['from']} 통계 유지")
         else:
@@ -515,7 +610,11 @@ def main(argv=None):
             save_comp(stats)
     # 빠른 대전 - 역할 고정 (rq=0): 밴이 없어서 밴률은 0. 실패가 많으면 기존 파일 유지
     if args.queue in ("both", "quick"):
-        qstats, qfailed = collect("0", order, map_keys, args, heroes, "빠른 대전")
+        try:
+            qstats, qfailed = collect("0", order, map_keys, args, heroes, "빠른 대전")
+        except Blocked as e:
+            print(f"{e} → 받기를 그만둠. data-qp.js는 그대로. 잠시 후 다시 시도")
+            return 1
         old_qp = read_data(QP_PATH) if os.path.exists(QP_PATH) else {}
         qhold, qratio = should_hold(qstats, old_qp)
         qbad = looks_broken(qstats, old_qp.get("stats"))
