@@ -450,7 +450,7 @@ def main(argv=None):
 
     def early(stats, failed):
         # '전체'와 --first 티어를 다 받은 순간 나머지 티어는 예전 값으로 채워 한 번 저장 → 화면이 바로 새 통계
-        if len(stats) != n_first or n_first == len(ranks) or not old.get("stats") or len(failed) > n_first * len(map_keys) * 0.1:
+        if len(stats) != n_first or n_first == len(ranks) or not heroes or not old.get("stats") or len(failed) > n_first * len(map_keys) * 0.1:
             return
         # 이전 통계를 유지하는 중이거나 '전체' 티어부터 판 수가 확 줄었으면(패치 직후) 섞어 저장하지 않고 끝에서 정한다
         quick = games_ratio(stats, old["stats"], ("all",))
@@ -479,6 +479,10 @@ def main(argv=None):
         if len(failed) > total * 0.1 and os.path.exists(OUT_PATH):
             print("실패가 많아 기존 data.js 유지. 잠시 후 다시 시도")
             return 1
+        # 응답은 왔는데 영웅이 하나도 없으면 (넥슨 페이지가 바뀐 것) 빈 통계로 덮어쓰지 않는다 (2026-12-09 실제로 있었음)
+        if not heroes and os.path.exists(OUT_PATH):
+            print("경쟁전: 영웅 0명 (넥슨 페이지가 바뀌었을 수 있음). 기존 data.js 유지")
+            return 1
         hold, ratio = should_hold(stats, old)
         if hold:
             kept = held_copy(old, ratio, now(), stats)
@@ -495,6 +499,9 @@ def main(argv=None):
         qhold, qratio = should_hold(qstats, old_qp)
         if len(qfailed) > total * 0.1 and os.path.exists(QP_PATH):
             print("빠른 대전: 실패가 많아 기존 data-qp.js 유지")
+            status = 1
+        elif not _filled(qstats) and os.path.exists(QP_PATH):
+            print("빠른 대전: 영웅 0명 (넥슨 페이지가 바뀌었을 수 있음). 기존 data-qp.js 유지")
             status = 1
         elif qhold:
             kept = held_copy(old_qp, qratio, now(), qstats)
