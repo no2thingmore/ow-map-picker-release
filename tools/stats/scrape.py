@@ -3,6 +3,7 @@
 사용: python scrape.py [--region korea] [--input pc] [--ranks diamond,master] [--delay 0.4] [--first grandmaster]
       python scrape.py --shared      공개 저장소의 공유 통계(GitHub가 하루 한 번 받아 둔 것)만 받기 (몇 초)
 패치 직후 새 통계의 판 수가 지금 통계보다 훨씬 적으면 지금 통계를 그대로 둔다 (HOLD_RATIO, data.js의 held)
+받은 통계가 비었거나(영웅 0명) 채워진 칸이 확 줄었으면 받기 실패로 보고 지금 파일을 그대로 둔다 (looks_broken, DROP_RATIO)
 """
 import argparse
 import json
@@ -33,6 +34,9 @@ DELAY_MAX = 5.0         # 막히면(실패하면) 요청 사이 대기를 이만
 HOLD_RATIO = 1 / 6
 HOLD_MAX_DAYS = 7       # 그래도 이만큼 지나면 새 통계로 (밸런스가 바뀐 뒤라 이전 통계를 너무 오래 쓰지 않게)
 HOLD_TIERS = ("gold", "platinum", "emerald", "diamond")  # 판 수 비교에 쓰는 티어 (판이 많아 추정이 안정)
+# 빈 통계 막기: 넥슨이 응답은 주는데 내용이 비어 있으면(2026-12-09~ 공유 통계 작업이 영웅 0명) 실패로 안 세서 빈 통계로 덮어쓸 수 있었다.
+# 채워진 칸(티어 × 맵 중 영웅이 있는 칸)이 지금 통계의 이 비율 미만이면 실패로 본다. 시즌이 바뀌어 맵 몇 개가 빠지는 정도는 통과하게 넉넉히
+DROP_RATIO = 0.5
 
 
 THUMB = 96  # 화면에는 40~44px로 보이니 2배 크기면 충분 (원본 256px ≈ 170KB → 약 15KB)
@@ -193,7 +197,19 @@ def _age_hours(updated):
 
 
 def _filled(stats):
-    return sum(1 for maps in (stats or {}).values() for v in maps.values() if v)
+    return sum(1 for maps in (stats or {}).values() for v in (maps or {}).values() if v)
+
+
+def looks_broken(stats, old_stats=None):
+    """새로 받은 통계를 버려야 하면 그 이유(글), 써도 되면 None.
+    버림 = 채워진 칸이 하나도 없음(영웅 0명) 또는 지금 통계(old_stats)의 DROP_RATIO 미만으로 줄어듦."""
+    n = _filled(stats)
+    if not n:
+        return "받은 통계가 비어 있음 (영웅 0명)"
+    old_n = _filled(old_stats)
+    if old_n and n < old_n * DROP_RATIO:
+        return f"채워진 칸이 지금 통계보다 확 줄어듦 ({old_n}칸 → {n}칸)"
+    return None
 
 
 # ---- 판 수 추정: shrink.js의 fitNoise와 같은 계산 (selftest가 node로 두 쪽 값을 비교) ----
@@ -352,6 +368,9 @@ def fetch_shared(base=SHARED_BASE):
         if old and _age_hours(old.get("updated")) <= age + 0.01:  # 같은 시각에 받은 것도 새것이 아님 (두 번 재는 사이 시간 차 빼고)
             not_newer.append(name)
             continue
+        if not _filled(d.get("stats")):
+            print(f"공유 통계 {name}가 비어 있어 직접 받음")
+            return 1
         if old and _filled(d.get("stats")) < _filled(old.get("stats")) * 0.9:
             print(f"공유 통계 {name}에 빈 칸이 많아 직접 받음")
             return 1
@@ -452,6 +471,8 @@ def main(argv=None):
         # '전체'와 --first 티어를 다 받은 순간 나머지 티어는 예전 값으로 채워 한 번 저장 → 화면이 바로 새 통계
         if len(stats) != n_first or n_first == len(ranks) or not old.get("stats") or len(failed) > n_first * len(map_keys) * 0.1:
             return
+        if looks_broken(stats, {t: old["stats"][t] for t in stats if t in old["stats"]}):  # 빈 통계는 섞어 저장하지 않음
+            return
         # 이전 통계를 유지하는 중이거나 '전체' 티어부터 판 수가 확 줄었으면(패치 직후) 섞어 저장하지 않고 끝에서 정한다
         quick = games_ratio(stats, old["stats"], ("all",))
         if old.get("held") or (quick is not None and quick < HOLD_RATIO):
@@ -479,6 +500,10 @@ def main(argv=None):
         if len(failed) > total * 0.1 and os.path.exists(OUT_PATH):
             print("실패가 많아 기존 data.js 유지. 잠시 후 다시 시도")
             return 1
+        bad = looks_broken(stats, old.get("stats"))
+        if bad:  # 응답은 왔는데 내용이 빈 경우. 기존 파일이 없어도 빈 파일은 만들지 않는다
+            print(f"경쟁전: {bad} → 기존 data.js 유지. 잠시 후 다시 시도")
+            return 1
         hold, ratio = should_hold(stats, old)
         if hold:
             kept = held_copy(old, ratio, now(), stats)
@@ -493,8 +518,12 @@ def main(argv=None):
         qstats, qfailed = collect("0", order, map_keys, args, heroes, "빠른 대전")
         old_qp = read_data(QP_PATH) if os.path.exists(QP_PATH) else {}
         qhold, qratio = should_hold(qstats, old_qp)
+        qbad = looks_broken(qstats, old_qp.get("stats"))
         if len(qfailed) > total * 0.1 and os.path.exists(QP_PATH):
             print("빠른 대전: 실패가 많아 기존 data-qp.js 유지")
+            status = 1
+        elif qbad:
+            print(f"빠른 대전: {qbad} → 기존 data-qp.js 유지")
             status = 1
         elif qhold:
             kept = held_copy(old_qp, qratio, now(), qstats)
